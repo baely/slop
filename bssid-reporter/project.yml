@@ -29,6 +29,9 @@ targets:
         UILaunchScreen: {}
         LSRequiresIPhoneOS: true
         CFBundleDisplayName: BSSID Reporter
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
         CFBundleIconName: AppIcon
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
