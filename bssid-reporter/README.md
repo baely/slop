@@ -37,6 +37,15 @@ open BSSIDReporter.xcodeproj
 
 Build and run on a physical device from Xcode. You'll need to configure signing with your Apple Developer account and ensure the WiFi Info entitlement is enabled in your provisioning profile.
 
+## TestFlight
+
+TestFlight builds expire after 90 days, so the **BSSID Reporter TestFlight**
+workflow (`.github/workflows/bssid-reporter-testflight.yml`) rebuilds the app on
+the self-hosted Mac mini runner every week and uploads it to App Store Connect.
+It can also be run by hand from the Actions tab. The marketing version comes
+from `MARKETING_VERSION` in `project.yml`; the build number is a UTC timestamp.
+The workflow header lists the secrets it needs.
+
 ## Technical Notes
 
 - Uses `kCLLocationAccuracyThreeKilometers` for minimal battery impact

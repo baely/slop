@@ -1,0 +1,159 @@
+name: BSSID Reporter TestFlight
+
+# Builds bssid-reporter on the self-hosted Mac mini runner and uploads it to
+# App Store Connect (TestFlight). TestFlight builds expire after 90 days, so
+# this runs weekly to keep a current build available, and can also be run by
+# hand. It never runs on pull requests, since the runner is a personal machine
+# attached to a public repo.
+#
+# Signing is Xcode automatic signing driven by an App Store Connect API key:
+# xcodebuild registers/fetches the certificates and provisioning profiles itself
+# (-allowProvisioningUpdates), so no .p12 or .mobileprovision is stored anywhere.
+#
+# The runner is a background service and cannot use the login keychain, so the
+# signing identity lives in a dedicated keychain on the runner
+# (~/Library/Keychains/ci-signing.keychain-db), shared with other repos that
+# build on this machine and created on first use. Xcode stores the "Apple
+# Development: Created via API" certificate's private key there. If that
+# keychain is ever deleted, revoke that certificate in the Apple developer
+# portal before the next run, or Xcode will refuse to create a new one.
+#
+# Required repo configuration:
+#   secrets.ASC_KEY_ID            App Store Connect API key ID
+#   secrets.ASC_ISSUER_ID         App Store Connect issuer ID (a UUID)
+#   secrets.ASC_API_KEY_P8        Full contents of the AuthKey_<id>.p8 file
+#   secrets.CI_KEYCHAIN_PASSWORD  Password for the runner's signing keychain
+#   vars.APPLE_TEAM_ID            Apple Developer team ID (10 characters)
+#
+# The marketing version is MARKETING_VERSION in bssid-reporter/project.yml. The
+# build number is a UTC timestamp, so it always increases.
+
+on:
+  schedule:
+    # Sundays 16:00 UTC (early Monday morning in Australia).
+    - cron: "0 16 * * 0"
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Upload the build to App Store Connect (TestFlight)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: bssid-reporter-testflight
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and upload
+    runs-on: [self-hosted, macOS, xcode]
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: bssid-reporter
+    env:
+      LANG: en_US.UTF-8
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      UPLOAD: ${{ github.event_name == 'schedule' || inputs.upload }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check signing configuration
+        env:
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          CI_KEYCHAIN_PASSWORD: ${{ secrets.CI_KEYCHAIN_PASSWORD }}
+        run: |
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_API_KEY_P8 CI_KEYCHAIN_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set (see the header of this workflow)"
+              exit 1
+            fi
+          done
+          key_path="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          (umask 077 && printf '%s\n' "$ASC_API_KEY_P8" > "$key_path")
+          echo "ASC_KEY_PATH=$key_path" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_ENV"
+
+      # Xcode creates signing keys in the default keychain, so point it at the
+      # signing keychain for the duration of the job (restored in Clean up).
+      # The keychain is left unlocked afterwards: another repo's job on this
+      # machine may be signing with it at the same time.
+      - name: Unlock signing keychain
+        env:
+          CI_KEYCHAIN_PASSWORD: ${{ secrets.CI_KEYCHAIN_PASSWORD }}
+        run: |
+          keychain="$HOME/Library/Keychains/ci-signing.keychain-db"
+          login="$HOME/Library/Keychains/login.keychain-db"
+          if [ ! -f "$keychain" ]; then
+            security create-keychain -p "$CI_KEYCHAIN_PASSWORD" "$keychain"
+            security set-keychain-settings "$keychain"
+          fi
+          security unlock-keychain -p "$CI_KEYCHAIN_PASSWORD" "$keychain"
+          security list-keychains -d user -s "$keychain" "$login"
+          security default-keychain -d user -s "$keychain"
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Archive
+        run: |
+          set -o pipefail
+          echo "Building build number $BUILD_NUMBER"
+          xcodebuild archive \
+            -project BSSIDReporter.xcodeproj \
+            -scheme BSSIDReporter \
+            -configuration Release \
+            -destination generic/platform=iOS \
+            -archivePath "$RUNNER_TEMP/BSSIDReporter.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            | xcbeautify --renderer github-actions
+
+      - name: Export (and upload to TestFlight)
+        run: |
+          set -o pipefail
+          destination=export
+          if [ "$UPLOAD" = "true" ]; then destination=upload; fi
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>$destination</string>
+            <key>teamID</key>
+            <string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/BSSIDReporter.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            | xcbeautify --renderer github-actions
+
+      - name: Clean up
+        if: always()
+        run: |
+          security default-keychain -d user -s "$HOME/Library/Keychains/login.keychain-db" || true
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+          rm -rf "$RUNNER_TEMP/BSSIDReporter.xcarchive" "$RUNNER_TEMP/DerivedData" "$RUNNER_TEMP/export"
